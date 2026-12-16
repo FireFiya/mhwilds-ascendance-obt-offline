@@ -1,7 +1,10 @@
 @echo off
 setlocal EnableExtensions
-chcp 65001 >nul
 title Monster Hunter Wilds: Ascendance - Offline
+
+rem Fixed copy of Play_Offline.cmd: Windows (CRLF) line endings, ASCII text only, no chcp.
+rem The original used Unix (LF) line endings plus UTF-8 Chinese text, which cmd.exe misreads.
+rem Added: if a leftover MonsterHunterWilds.exe is running, offers to force-close it first.
 
 set "HERE=%~dp0"
 set "GAME_EXE=%HERE%MonsterHunterWilds.exe"
@@ -16,44 +19,73 @@ if not exist "%LAUNCHER%" goto :bad_layout
 if not exist "%SHIM%" goto :bad_layout
 if not exist "%ASSET_MARKER%" goto :bad_layout
 
-tasklist /FI "IMAGENAME eq MonsterHunterWilds.exe" /NH 2>nul | find /I "MonsterHunterWilds.exe" >nul
-if not errorlevel 1 (
-    echo [提示] 游戏已经在运行。
-    echo 请先完全退出 MonsterHunterWilds，再运行本启动器。
-    echo.
-    pause
-    exit /b 1
-)
+call :is_running
+if errorlevel 1 goto :launch
 
+echo [!] MonsterHunterWilds.exe is already running, probably left over from an earlier launch.
+echo     If you are still playing, press N and quit from the game menu first.
+echo.
+choice /C YN /M "Force-close it now and continue"
+if errorlevel 2 exit /b 1
+call :force_close
+if errorlevel 1 goto :close_failed
+echo Closed. Continuing...
+echo.
+
+:launch
 if exist "%LOG%" del /q "%LOG%" >nul 2>nul
 
-echo 正在启动 Monster Hunter Wilds: Ascendance 离线模式...
-echo 注入完成后游戏窗口会自动出现，请等待约 40 秒进入标题画面。
+echo Starting Monster Hunter Wilds: Ascendance in offline mode...
+echo The game window appears after injection. The title screen takes about 40 seconds.
 echo.
 
 "%LAUNCHER%" "%GAME_EXE%" "%SHIM%" "%LOG%"
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo.
-    echo [错误] 启动失败，错误码 %RC%。
-    echo 请确认没有替换demo目录里的原版 steam_api64.dll。
-    echo 日志位置: "%LOG%"
+    echo [ERROR] Launch failed, error code %RC%.
+    echo Make sure steam_api64.dll in the demo folder is the original file.
+    echo Log: "%LOG%"
     echo.
     pause
     exit /b %RC%
 )
 
 echo.
-echo 游戏已启动。可以关闭本窗口。
-echo 日志位置: "%LOG%"
+echo Game started. You can close this window.
+echo Log: "%LOG%"
 timeout /t 5 /nobreak >nul
 exit /b 0
 
-:bad_layout
-echo [错误] 没有在当前目录找到完整的离线包文件。
-echo 请把压缩包里的 Play_Offline.cmd 和 mhws_offline 文件夹一起解压到demo根目录
-echo （也就是 MonsterHunterWilds.exe 所在的文件夹），然后再双击 Play_Offline.cmd。
+:close_failed
 echo.
-echo 当前目录: "%HERE%"
+echo [ERROR] Could not close MonsterHunterWilds.exe.
+echo Close it in Task Manager, Details tab, then run this file again.
+echo.
 pause
+exit /b 1
+
+:bad_layout
+echo [ERROR] Offline package files were not found next to this file.
+echo Put Play_Offline.cmd and the mhws_offline folder in the demo root folder
+echo (the folder that contains MonsterHunterWilds.exe), then run it again.
+echo.
+echo Current folder: "%HERE%"
+pause
+exit /b 1
+
+:is_running
+rem Errorlevel 0 if MonsterHunterWilds.exe is running, 1 if not.
+tasklist /FI "IMAGENAME eq MonsterHunterWilds.exe" /NH 2>nul | find /I "MonsterHunterWilds.exe" >nul
+exit /b %errorlevel%
+
+:force_close
+rem Ends the launcher and the game, then waits up to 10 seconds. Errorlevel 0 = closed.
+taskkill /F /IM inject_launcher.exe >nul 2>nul
+taskkill /F /IM MonsterHunterWilds.exe >nul 2>nul
+for /L %%i in (1,1,10) do (
+    call :is_running
+    if errorlevel 1 exit /b 0
+    timeout /t 1 /nobreak >nul
+)
 exit /b 1
