@@ -2,7 +2,7 @@
 
 让已结束测试的《Monster Hunter Wilds: Ascendance - OBT Version》Steam Demo（AppID `3065170`）通过进程内离线兼容层以单人离线方式运行。
 
-本仓库是 [Coomfu/mhwilds-ascendance-obt-offline](https://github.com/Coomfu/mhwilds-ascendance-obt-offline) 的 fork：离线兼容层沿用原作者的版本，启动器换成自行编写、附带源代码的 `Start_Offline.exe`，额外提供残留进程处理、崩溃提示、存档写入确认与运行日志。不启动本地服务、不修改 `hosts`、不安装证书，也不会替换或修改原版 `steam_api64.dll`。
+本仓库是 [Coomfu/mhwilds-ascendance-obt-offline](https://github.com/Coomfu/mhwilds-ascendance-obt-offline) 的 fork：离线兼容层以原作者的源代码为基础并加入存档安全修改，启动器换成自行编写的 `Start_Offline.exe`，额外提供启动前自动备份存档、残留进程处理、崩溃提示、存档写入确认与运行日志；所有 exe/dll 均由 `source\` 一键编译。不启动本地服务、不修改 `hosts`、不安装证书，也不会替换或修改原版 `steam_api64.dll`。
 
 ## 下载
 
@@ -29,8 +29,9 @@
 - 确认游戏进程与窗口确实出现。
 - 游戏窗口关闭后进程超过 60 秒仍未结束时提示可能卡住（只提示，不会自动关闭游戏）。正常退出时窗口关闭后进程可能还需要数十秒（实测约 40 秒）才结束，属正常现象。
 - 游戏崩溃时显示结束代码。
+- 启动前自动备份存档到 `mhws_offline\save_backups\<日期_时间>\`，默认保留最近 10 份。
 - 游戏结束后检查本次是否写入存档。
-- 全部过程记录在 `mhws_offline\launcher.log`；提示秒数可在 `mhws_offline\launcher.ini` 修改。
+- 全部过程记录在 `mhws_offline\launcher.log`；提示秒数（`LingerSeconds`）与备份份数（`BackupKeep`，0 为关闭）可在 `mhws_offline\launcher.ini` 修改。
 - 残留进程也可以用 `Close_Offline.cmd` 手动关闭（未存档的进度会丢失）。
 
 ## 手柄支持
@@ -75,46 +76,55 @@ NATIVE INPUT mode active; real SteamInput bridge disabled
 <demo目录>\mhws_offline_save\3065170\remote\win64_save
 ```
 
-存档写入时会先清空原文件再写入，写到一半崩溃或断电可能导致存档损坏，**建议游玩前自行备份 `3065170` 文件夹**。删除 MOD 文件不会删除存档。
+- 存档先写入同目录的临时文件（`.mhwstmp`），写完并刷新到磁盘后再用 `MoveFileExW` 替换原文件；写到一半崩溃或断电时原存档保持不变。
+- `Start_Offline.exe` 每次启动前自动备份存档到 `mhws_offline\save_backups\`。恢复时先退出游戏，再把备份中 `<账号ID>\` 下的文件复制回 `win64_save`。
+- 删除 MOD 文件不会删除存档。
 
 ## 仓库结构
 
 ```text
 Start_Offline.exe          启动器
-start_offline.c            启动器源代码
 Close_Offline.cmd          强制关闭残留进程
 README.txt                 玩家使用说明
 mhws_offline/
-  inject_launcher.exe      原作者：加载器
-  mhws_steam_shim.dll      原作者：离线兼容层
-  assets/                  原作者：离线响应资源
+  inject_launcher.exe      加载器
+  mhws_steam_shim.dll      离线兼容层
+  assets/                  离线响应资源（原作者）
   launcher.ini             启动器设置
-source/                    原作者：离线兼容层源代码与构建脚本
+source/
+  build_all.cmd            一键编译全部
+  steam_shim/              离线兼容层源代码（原作者，含本 fork 的修改）
+  launcher/                inject_launcher.cpp（原作者）与 start_offline.c（启动器）
 ```
 
 ## 从源码构建
 
-- `Start_Offline.exe`：
-
-```bat
-cl /O2 /utf-8 start_offline.c /link /SUBSYSTEM:WINDOWS advapi32.lib user32.lib
-```
-
-  或使用 zig：`zig cc -target x86_64-windows-gnu -O2 -s -Wl,--subsystem,windows start_offline.c -o Start_Offline.exe -ladvapi32 -luser32`
-
-- 离线兼容层（`inject_launcher.exe`、`mhws_steam_shim.dll`）：需要 Windows 10/11 x64、Visual Studio 2022 Build Tools（含“使用 C++ 的桌面开发”工作负载）和 Windows SDK，详见 [source/BUILDING.md](source/BUILDING.md)。
+需要 Windows 10/11 x64、Visual Studio 2022 Build Tools（含“使用 C++ 的桌面开发”工作负载）和 Windows SDK：
 
 ```bat
 cd source
 build_all.cmd
 ```
 
+产物：
+
+```text
+source\steam_shim\mhws_steam_shim.dll   → mhws_offline\
+source\launcher\inject_launcher.exe     → mhws_offline\
+source\launcher\Start_Offline.exe       → demo 根目录
+```
+
+详见 `source/BUILDING.md`。
+
 ## 原作者与修改说明
 
-- 离线兼容层（`mhws_offline\inject_launcher.exe`、`mhws_offline\mhws_steam_shim.dll`、`mhws_offline\assets\`）、`source\` 下的源代码及原版说明均出自原作者 **Coomfu**：<https://github.com/Coomfu/mhwilds-ascendance-obt-offline>
+- 离线兼容层（`inject_launcher`、`mhws_steam_shim` 的源代码、`mhws_offline\assets\`）及原版说明均出自原作者 **Coomfu**：<https://github.com/Coomfu/mhwilds-ascendance-obt-offline>
 - 本 fork 的修改：
   - 以 `Start_Offline.exe`（含源代码 `start_offline.c`）与 `launcher.ini` 取代原版的 `Play_Offline.exe` 和 `Play_Offline.cmd`；
-  - 新增 `Close_Offline.cmd`。
+  - 新增 `Close_Offline.cmd`；
+  - 启动前自动备份存档；
+  - `steam_shim.cpp`：存档改为“临时文件 + 原子替换”写入，取消写入流时不再删除原存档，存档路径检查拒绝 `\x`、`D:x`、`//server` 等越界写法，`SteamAPI_Shutdown` 之后记录进程存活心跳以追踪退出缓慢；
+  - 启动器源代码移入 `source/launcher/`，由 `build_all.cmd` 一并编译，移除原版 `play_offline.cpp` 与 `source/portable/`。
 - 原版启动器请到原仓库获取；离线兼容层的功能与版权归原作者所有，请到原仓库关注更新。
 
 ## 说明

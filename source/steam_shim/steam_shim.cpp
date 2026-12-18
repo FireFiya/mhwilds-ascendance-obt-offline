@@ -3,6 +3,7 @@
 #include <winreg.h>
 #include <bcrypt.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <intrin.h>
 
 #include <algorithm>
@@ -100,6 +101,7 @@ struct PendingBroadcast {
 
 struct FileWriteStreamState {
     std::filesystem::path path;
+    std::filesystem::path tempPath;
     std::ofstream stream;
     uint64_t written = 0;
     bool failed = false;
@@ -513,8 +515,16 @@ bool BuildRemotePath(const char* relative, std::filesystem::path& output) {
     if (g_remoteRoot.empty() || !relative || !*relative) {
         return false;
     }
-    std::filesystem::path candidate(Utf8ToWide(relative));
-    if (candidate.is_absolute()) {
+    const std::wstring wide = Utf8ToWide(relative);
+    // Reject drive-relative ("D:foo"), alternate data streams ("a:b") and
+    // device/wildcard characters outright.
+    if (wide.empty() || wide.find_first_of(L":*?\"<>|") != std::wstring::npos) {
+        return false;
+    }
+    std::filesystem::path candidate(wide);
+    // Reject "C:\x", "\x", "//server/x" and anything else that is rooted.
+    if (candidate.is_absolute() || candidate.has_root_name() ||
+        candidate.has_root_directory()) {
         return false;
     }
     for (const auto& component : candidate) {
@@ -526,8 +536,62 @@ bool BuildRemotePath(const char* relative, std::filesystem::path& output) {
     if (candidate.empty() || candidate == L".") {
         return false;
     }
-    output = std::filesystem::path(g_remoteRoot) / candidate;
+    const std::filesystem::path root(g_remoteRoot);
+    const std::filesystem::path joined = (root / candidate).lexically_normal();
+    // Final guard: the result must still live under the remote root.
+    const std::filesystem::path back = joined.lexically_relative(root);
+    if (back.empty() || *back.begin() == L"..") {
+        return false;
+    }
+    output = joined;
     return true;
+}
+
+// Saves are written to "<name>.mhwstmp" first and then swapped into place, so
+// a crash or kill in the middle of a write leaves the previous save intact.
+std::filesystem::path TempPathFor(const std::filesystem::path& target) {
+    std::filesystem::path temp = target;
+    temp += L".mhwstmp";
+    return temp;
+}
+
+bool CommitTempFile(const std::filesystem::path& temp, const std::filesystem::path& target) {
+    if (MoveFileExW(temp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    LogLine("RS commit FAIL err=%lu\n", GetLastError());
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+bool AtomicWriteFile(const std::filesystem::path& target, const char* data, uint64_t size) {
+    std::error_code error;
+    std::filesystem::create_directories(target.parent_path(), error);
+    const std::filesystem::path temp = TempPathFor(target);
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        LogLine("RS temp open FAIL err=%lu\n", GetLastError());
+        return false;
+    }
+    bool ok = true;
+    uint64_t offset = 0;
+    while (ok && data && offset < size) {
+        const DWORD chunk = static_cast<DWORD>(
+            (std::min<uint64_t>)(size - offset, 0x40000000ULL));
+        DWORD written = 0;
+        ok = WriteFile(file, data + offset, chunk, &written, nullptr) && written == chunk;
+        offset += written;
+    }
+    ok = ok && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!ok) {
+        LogLine("RS temp write FAIL err=%lu\n", GetLastError());
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    return CommitTempFile(temp, target);
 }
 
 uint64_t UnixTimeFromFileTime(const FILETIME& fileTime) {
@@ -558,6 +622,10 @@ void CollectRemoteFiles(std::vector<std::pair<std::string, int32_t>>& output) {
             break;
         }
         if (!entry.is_regular_file(error)) {
+            continue;
+        }
+        // Leftover temp files from an interrupted write are not saves.
+        if (entry.path().extension() == L".mhwstmp") {
             continue;
         }
         const auto relative = std::filesystem::relative(entry.path(), root, error);
@@ -863,19 +931,11 @@ uint64_t DispatchRemoteStorage(uint32_t method, uint64_t a1, uint64_t a2, uint64
             if (!BuildRemotePath(name, path)) {
                 return 0;
             }
-            std::error_code error;
-            std::filesystem::create_directories(path.parent_path(), error);
-            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-            if (!stream) {
-                LogLine("RS FileWrite FAIL '%s'\n", name ? name : "(null)");
-                return 0;
-            }
             const auto* data = reinterpret_cast<const char*>(a2);
-            stream.write(data, static_cast<std::streamsize>(a3));
-            stream.close();
+            const bool ok = AtomicWriteFile(path, data, a3);
             LogLine("RS FileWrite '%s' size=%llu ok=%d\n", name ? name : "(null)",
-                    static_cast<unsigned long long>(a3), stream ? 1 : 0);
-            return stream ? 1 : 0;
+                    static_cast<unsigned long long>(a3), ok ? 1 : 0);
+            return ok ? 1 : 0;
         }
         case 1: {  // FileRead(name, buffer, size)
             if (!BuildRemotePath(name, path)) {
@@ -895,17 +955,8 @@ uint64_t DispatchRemoteStorage(uint32_t method, uint64_t a1, uint64_t a2, uint64
         case 2: {  // FileWriteAsync(name, data, size) -> SteamAPICall_t
             bool wrote = false;
             if (BuildRemotePath(name, path)) {
-                std::error_code error;
-                std::filesystem::create_directories(path.parent_path(), error);
-                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-                if (stream) {
-                    const auto* data = reinterpret_cast<const char*>(a2);
-                    if (a3 > 0 && data) {
-                        stream.write(data, static_cast<std::streamsize>(a3));
-                    }
-                    stream.close();
-                    wrote = static_cast<bool>(stream);
-                }
+                const auto* data = reinterpret_cast<const char*>(a2);
+                wrote = AtomicWriteFile(path, data, data ? a3 : 0);
             }
             int32_t result = wrote ? 1 : 9;
             PendingCallResult pending{};
@@ -1042,7 +1093,8 @@ uint64_t DispatchRemoteStorage(uint32_t method, uint64_t a1, uint64_t a2, uint64
             std::filesystem::create_directories(path.parent_path(), error);
             FileWriteStreamState state;
             state.path = path;
-            state.stream.open(path, std::ios::binary | std::ios::trunc);
+            state.tempPath = TempPathFor(path);
+            state.stream.open(state.tempPath, std::ios::binary | std::ios::trunc);
             if (!state.stream) {
                 LogLine("RS FileWriteStreamOpen open FAIL '%s'\n", name ? name : "(null)");
                 return 0;
@@ -1090,6 +1142,11 @@ uint64_t DispatchRemoteStorage(uint32_t method, uint64_t a1, uint64_t a2, uint64
                     ok = !state.failed && static_cast<bool>(state.stream);
                     state.stream.close();
                     ok = ok && static_cast<bool>(state.stream);
+                    if (ok) {
+                        ok = CommitTempFile(state.tempPath, state.path);
+                    } else {
+                        DeleteFileW(state.tempPath.c_str());
+                    }
                     written = state.written;
                     g_writeStreams.erase(found);
                 }
@@ -1105,8 +1162,8 @@ uint64_t DispatchRemoteStorage(uint32_t method, uint64_t a1, uint64_t a2, uint64
             auto found = g_writeStreams.find(handle);
             if (found != g_writeStreams.end()) {
                 found->second.stream.close();
-                std::error_code error;
-                std::filesystem::remove(found->second.path, error);
+                // Only the unfinished temp file is dropped; the existing save stays.
+                DeleteFileW(found->second.tempPath.c_str());
                 g_writeStreams.erase(found);
                 LogLine("RS FileWriteStreamCancel handle=%llx\n",
                         static_cast<unsigned long long>(handle));
@@ -5245,8 +5302,50 @@ extern "C" __declspec(dllexport) void SteamAPI_RunCallbacks() {
     CallRealSteamRunCallbacks();
 }
 
+// After SteamAPI_Shutdown the game still takes a while to exit. This thread
+// only writes a heartbeat line every 5 s (with the process thread count) so the
+// log shows how long the process lingers and whether anything else ran.
+DWORD CountProcessThreads() {
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD count = 0;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID == pid) {
+                ++count;
+            }
+        } while (Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+DWORD WINAPI ShutdownHeartbeatThread(LPVOID) {
+    for (int elapsed = 5; elapsed <= 180; elapsed += 5) {
+        Sleep(5000);
+        LogLine("TRACE post-shutdown alive +%ds threads=%lu\n", elapsed, CountProcessThreads());
+    }
+    return 0;
+}
+
+void StartShutdownHeartbeat() {
+    static LONG started = 0;
+    if (InterlockedExchange(&started, 1) != 0) {
+        return;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, ShutdownHeartbeatThread, nullptr, 0, nullptr);
+    if (thread) {
+        CloseHandle(thread);
+    }
+}
+
 extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
-    LogLine("EXPORT SteamAPI_Shutdown\n");
+    LogLine("EXPORT SteamAPI_Shutdown threads=%lu\n", CountProcessThreads());
     InterlockedExchange(&g_callbackStopRequested, 1);
     HANDLE eventHandle = g_callbackEvent;
     if (eventHandle) {
@@ -5266,6 +5365,7 @@ extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
     }
     ShutdownRealSteam();
     LogLine("EXPORT SteamAPI_Shutdown complete\n");
+    StartShutdownHeartbeat();
 }
 
 extern "C" __declspec(dllexport) void* SteamInternal_ContextInit(void* contextInitData) {

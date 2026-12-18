@@ -7,7 +7,9 @@
  *   1. Checks that the package files are in place.
  *   2. If MonsterHunterWilds.exe is already running (left over from an earlier
  *      launch), asks whether to force-close it before starting. Default: No.
- *   3. Notes the save folder(s) and their newest file time.
+ *   3. Notes the save folder(s) and their newest file time, and copies them to
+ *      mhws_offline\save_backups\<date_time>\ before the game starts
+ *      (keeps the newest BackupKeep copies, default 10; 0 turns it off).
  *   4. Starts mhws_offline\inject_launcher.exe exactly like the original Play_Offline.exe
  *      and waits up to 120 seconds for it to finish.
  *   5. Confirms the game process started and its window appeared.
@@ -23,13 +25,13 @@
  * Settings: mhws_offline\launcher.ini
  *   [launcher]
  *   LingerSeconds=30
+ *   BackupKeep=10
  *
- * Build (x64, Windows GUI, no console window):
- *   zig cc -target x86_64-windows-gnu -O2 -s -Wl,--subsystem,windows start_offline.c \
- *          -o Start_Offline.exe -ladvapi32 -luser32
- *   or with MSVC:
- *   cl /O2 /utf-8 start_offline.c /link /SUBSYSTEM:WINDOWS advapi32.lib user32.lib
+ * Built by build_inject.cmd (MSVC):
+ *   cl /O2 /utf-8 start_offline.c /Fe:Start_Offline.exe /link /SUBSYSTEM:WINDOWS advapi32.lib user32.lib
  */
+
+#define _CRT_SECURE_NO_WARNINGS
 
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
@@ -48,6 +50,7 @@
 #define PROCESS_WAIT_MS     30000
 #define WINDOW_WAIT_MS      (5 * 60 * 1000)
 #define POLL_MS             1000
+#define BACKUP_DIR_NAME     L"save_backups"
 
 static wchar_t g_here[MAX_PATH];
 static wchar_t g_modDir[MAX_PATH];
@@ -278,6 +281,163 @@ static int collect_save_dirs(SaveDir *dirs)
     return n;
 }
 
+/* -------------------------------------------------------- save backup */
+
+static BOOL is_temp_save(const wchar_t *name)
+{
+    size_t n = wcslen(name), m = wcslen(L".mhwstmp");
+    return n >= m && _wcsicmp(name + n - m, L".mhwstmp") == 0;
+}
+
+/* Copies every file under src into dst (created as needed). Returns files copied, -1 on error. */
+static int copy_tree(const wchar_t *src, const wchar_t *dst, int depth)
+{
+    if (depth > 4) return 0;
+    if (!CreateDirectoryW(dst, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return -1;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH - 1, L"%ls\\*", src);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int copied = 0;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        wchar_t s[MAX_PATH], d[MAX_PATH];
+        _snwprintf(s, MAX_PATH - 1, L"%ls\\%ls", src, fd.cFileName); s[MAX_PATH - 1] = 0;
+        _snwprintf(d, MAX_PATH - 1, L"%ls\\%ls", dst, fd.cFileName); d[MAX_PATH - 1] = 0;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            int r = copy_tree(s, d, depth + 1);
+            if (r < 0) { copied = -1; break; }
+            copied += r;
+        } else if (!is_temp_save(fd.cFileName)) {
+            if (!CopyFileW(s, d, FALSE)) { copied = -1; break; }
+            copied++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return copied;
+}
+
+/* Deletes a folder this launcher created (files and sub-folders, max depth 6). */
+static void delete_tree(const wchar_t *dir, int depth)
+{
+    if (depth > 6) return;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH - 1, L"%ls\\*", dir);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            wchar_t p[MAX_PATH];
+            _snwprintf(p, MAX_PATH - 1, L"%ls\\%ls", dir, fd.cFileName); p[MAX_PATH - 1] = 0;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) delete_tree(p, depth + 1);
+            else { SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p); }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir);
+}
+
+/* Backup folder names look like 20261218_213600 (15 chars, digits and one '_'). */
+static BOOL is_backup_name(const wchar_t *name)
+{
+    if (wcslen(name) != 15 || name[8] != L'_') return FALSE;
+    for (int i = 0; i < 15; i++) {
+        if (i == 8) continue;
+        if (name[i] < L'0' || name[i] > L'9') return FALSE;
+    }
+    return TRUE;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return wcscmp((const wchar_t *)a, (const wchar_t *)b);
+}
+
+/* Keeps only the newest `keep` backup folders. */
+static void prune_backups(const wchar_t *root, int keep)
+{
+    static wchar_t names[512][16];
+    int n = 0;
+    wchar_t pattern[MAX_PATH];
+    _snwprintf(pattern, MAX_PATH - 1, L"%ls\\*", root);
+    pattern[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            is_backup_name(fd.cFileName) && n < 512) {
+            wcscpy(names[n++], fd.cFileName);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    qsort(names, n, sizeof(names[0]), cmp_names);
+    for (int i = 0; i + keep < n; i++) {
+        wchar_t p[MAX_PATH];
+        _snwprintf(p, MAX_PATH - 1, L"%ls\\%ls", root, names[i]); p[MAX_PATH - 1] = 0;
+        delete_tree(p, 0);
+        log_line(L"已刪除舊的存檔備份：%ls", names[i]);
+    }
+}
+
+/* <Steam>\userdata\<id>\3065170\remote\win64_save -> "<id>", fallback -> "local". */
+static void backup_label(const wchar_t *saveDir, wchar_t *out, size_t cch)
+{
+    const wchar_t *u = wcsstr(saveDir, L"\\userdata\\");
+    if (u) {
+        u += 10;
+        size_t i = 0;
+        while (u[i] && u[i] != L'\\' && i + 1 < cch) { out[i] = u[i]; i++; }
+        out[i] = 0;
+        if (i) return;
+    }
+    wcsncpy(out, L"local", cch - 1);
+    out[cch - 1] = 0;
+}
+
+static void backup_saves(const SaveDir *dirs, int n, int keep)
+{
+    if (keep <= 0) { log_line(L"自動備份已關閉（BackupKeep=0）。"); return; }
+    if (n == 0) return;
+    wchar_t root[MAX_PATH], stamp[32], dest[MAX_PATH];
+    _snwprintf(root, MAX_PATH - 1, L"%ls\\" BACKUP_DIR_NAME, g_modDir);
+    root[MAX_PATH - 1] = 0;
+    CreateDirectoryW(root, NULL);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    _snwprintf(stamp, 31, L"%04u%02u%02u_%02u%02u%02u",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    stamp[31] = 0;
+    _snwprintf(dest, MAX_PATH - 1, L"%ls\\%ls", root, stamp);
+    dest[MAX_PATH - 1] = 0;
+    int total = 0;
+    BOOL failed = FALSE;
+    for (int i = 0; i < n; i++) {
+        if (dirs[i].files == 0) continue;
+        wchar_t label[64], d[MAX_PATH];
+        backup_label(dirs[i].path, label, 64);
+        CreateDirectoryW(dest, NULL);
+        _snwprintf(d, MAX_PATH - 1, L"%ls\\%ls", dest, label);
+        d[MAX_PATH - 1] = 0;
+        int r = copy_tree(dirs[i].path, d, 0);
+        if (r < 0) failed = TRUE; else total += r;
+    }
+    if (failed) {
+        log_line(L"存檔備份失敗（%ls）。", dest);
+        warn_async(L"啟動前的自動存檔備份失敗，遊戲仍會照常啟動。\n詳情請看 mhws_offline\\launcher.log。");
+        return;
+    }
+    if (total == 0) return;
+    log_line(L"已備份 %d 個存檔檔案到 %ls", total, dest);
+    prune_backups(root, keep);
+}
+
 /* ------------------------------------------------------------- main */
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
@@ -319,10 +479,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     int lingerSec = (int)GetPrivateProfileIntW(L"launcher", L"LingerSeconds", 30, iniPath);
     if (lingerSec < 5) lingerSec = 5;
     if (lingerSec > 600) lingerSec = 600;
+    int backupKeep = (int)GetPrivateProfileIntW(L"launcher", L"BackupKeep", 10, iniPath);
+    if (backupKeep < 0) backupKeep = 0;
+    if (backupKeep > 200) backupKeep = 200;
 
     log_line(L"======== 啟動 ========");
     log_line(L"遊戲資料夾：%ls", g_here);
-    log_line(L"殘留提示秒數：%d", lingerSec);
+    log_line(L"殘留提示秒數：%d，保留備份數：%d", lingerSec, backupKeep);
 
     /* 2. Leftover game from an earlier launch */
     if (find_process(GAME_EXE_NAME)) {
@@ -351,6 +514,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (nBefore == 0) log_line(L"目前沒有找到存檔資料夾（第一次玩是正常的）。");
     for (int i = 0; i < nBefore; i++)
         log_line(L"存檔資料夾：%ls（%d 個檔案）", before[i].path, before[i].files);
+    backup_saves(before, nBefore, backupKeep);
     FILETIME ftStart;
     GetSystemTimeAsFileTime(&ftStart);
     ULONGLONG sessionStart = ((ULONGLONG)ftStart.dwHighDateTime << 32) | ftStart.dwLowDateTime;
