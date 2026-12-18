@@ -17,7 +17,8 @@
  *      Staying alive until then keeps the Steam session, so Steam Input works
  *      when this exe is added to Steam as a non-Steam game.
  *   7. If the game window has been closed for LingerSeconds (default 30) but
- *      the process is still running, shows a warning. It never closes the game.
+ *      the process is still running, asks whether to force-close it (default:
+ *      No). It never closes the game without that answer.
  *   8. If the game ends with a crash code, shows the code.
  *   9. Checks whether the save files were updated during this session.
  *
@@ -164,6 +165,42 @@ static int kill_all(const wchar_t *exeName)
     }
     CloseHandle(snap);
     return killed;
+}
+
+/* Non-blocking "force close?" question (default: No). The main thread keeps
+   waiting for the game; if the game ends on its own the launcher exits and the
+   question disappears with it. */
+typedef struct { DWORD pid; wchar_t text[600]; } KillAsk;
+
+static DWORD WINAPI ask_kill_thread(LPVOID p)
+{
+    KillAsk *ask = (KillAsk *)p;
+    int r = msg_box(ask->text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    if (r == IDYES) {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, ask->pid);
+        BOOL ok = h && TerminateProcess(h, 1);
+        if (h) CloseHandle(h);
+        kill_all(LOADER_EXE_NAME);
+        log_line(ok ? L"使用者選擇強制關閉，已結束遊戲程序。"
+                    : L"使用者選擇強制關閉，但無法結束遊戲程序。");
+        if (!ok)
+            msg_box(L"無法結束 MonsterHunterWilds.exe。\n請到工作管理員的「詳細資料」頁手動結束。",
+                    MB_OK | MB_ICONERROR);
+    } else {
+        log_line(L"使用者選擇繼續等待。");
+    }
+    HeapFree(GetProcessHeap(), 0, ask);
+    return 0;
+}
+
+static void ask_kill_async(DWORD pid, const wchar_t *text)
+{
+    KillAsk *ask = (KillAsk *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(KillAsk));
+    if (!ask) return;
+    ask->pid = pid;
+    wcsncpy(ask->text, text, 599);
+    HANDLE t = CreateThread(NULL, 0, ask_kill_thread, ask, 0, NULL);
+    if (t) CloseHandle(t); else HeapFree(GetProcessHeap(), 0, ask);
 }
 
 typedef struct { DWORD pid; BOOL found; } WinSearch;
@@ -595,8 +632,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         log_line(L"遊戲視窗已出現（%llu 秒）。", (GetTickCount64() - tStart) / 1000);
     } else if (!exited) {
         log_line(L"5 分鐘內沒有出現遊戲視窗，繼續等待遊戲結束。");
-        warn_async(L"遊戲程序已啟動，但 5 分鐘內沒有出現遊戲視窗。\n"
-                   L"可能卡在啟動階段。可以再等一下，或用 Close_Offline.cmd 關閉後重試。");
+        ask_kill_async(gamePid,
+                       L"遊戲程序已啟動，但 5 分鐘內沒有出現遊戲視窗，可能卡在啟動階段。\n\n"
+                       L"要強制關閉遊戲嗎？\n"
+                       L"（按「否」會繼續等待）");
     }
 
     /* 7. Wait for exit; warn once if the window is gone but the process stays */
@@ -616,10 +655,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
             wchar_t t[512];
             _snwprintf(t, 511,
                 L"遊戲視窗已關閉 %d 秒，但 MonsterHunterWilds.exe 仍在背景執行，可能卡住了。\n\n"
-                L"可以再等它自己結束，或執行 Close_Offline.cmd 強制關閉（未存檔的進度會遺失）。",
+                L"要強制關閉嗎？（未存檔的進度會遺失）\n"
+                L"按「否」會繼續等它自己結束。",
                 lingerSec);
             t[511] = 0;
-            warn_async(t);
+            ask_kill_async(gamePid, t);
         }
     }
 

@@ -13,7 +13,7 @@
 ## 快速开始
 
 1. 完全退出正在运行的游戏，并建议先备份存档（见下方“存档位置”）。
-2. 确保 `Start_Offline.exe`、`Close_Offline.cmd`、`mhws_offline\` 与 `MonsterHunterWilds.exe` 位于同一级目录。
+2. 确保 `Start_Offline.exe`、`mhws_offline\` 与 `MonsterHunterWilds.exe` 位于同一级目录。
 3. 双击 `Start_Offline.exe`。
 4. 等待约 40 秒进入标题画面，选择 **开始游戏** → **单人在线**。
 5. 如需排查问题，请查看 `mhws_offline\launcher.log` 与 `mhws_offline\steam_shim_calls.log`。
@@ -27,12 +27,11 @@
 - 一切正常时不弹出任何提示。
 - 启动前发现上次残留的 `MonsterHunterWilds.exe`：询问是否强制关闭后再启动（默认“否”）。
 - 确认游戏进程与窗口确实出现。
-- 游戏窗口关闭后进程超过 60 秒仍未结束时提示可能卡住（只提示，不会自动关闭游戏）。正常退出时窗口关闭后进程可能还需要数十秒（实测约 40 秒）才结束，属正常现象。
+- 游戏窗口关闭后进程超过 60 秒仍未结束，或 5 分钟内没有出现游戏窗口时，询问是否强制关闭（默认“否”，不回答就不会关闭游戏）。正常退出时窗口关闭后进程可能还需要数十秒（实测约 40 秒）才结束，属正常现象。
 - 游戏崩溃时显示结束代码。
 - 启动前自动备份存档到 `mhws_offline\save_backups\<日期_时间>\`，默认保留最近 10 份。
 - 游戏结束后检查本次是否写入存档。
 - 全部过程记录在 `mhws_offline\launcher.log`；提示秒数（`LingerSeconds`）与备份份数（`BackupKeep`，0 为关闭）可在 `mhws_offline\launcher.ini` 修改。
-- 残留进程也可以用 `Close_Offline.cmd` 手动关闭（未存档的进度会丢失）。
 
 ## 手柄支持
 
@@ -84,7 +83,6 @@ NATIVE INPUT mode active; real SteamInput bridge disabled
 
 ```text
 Start_Offline.exe          启动器
-Close_Offline.cmd          强制关闭残留进程
 README.txt                 玩家使用说明
 mhws_offline/
   inject_launcher.exe      加载器
@@ -121,7 +119,6 @@ source\launcher\Start_Offline.exe       → demo 根目录
 - 离线兼容层（`inject_launcher`、`mhws_steam_shim` 的源代码、`mhws_offline\assets\`）及原版说明均出自原作者 **Coomfu**：<https://github.com/Coomfu/mhwilds-ascendance-obt-offline>
 - 本 fork 的修改：
   - 以 `Start_Offline.exe`（含源代码 `start_offline.c`）与 `launcher.ini` 取代原版的 `Play_Offline.exe` 和 `Play_Offline.cmd`；
-  - 新增 `Close_Offline.cmd`；
   - 启动前自动备份存档；
   - `steam_shim.cpp`：存档改为“临时文件 + 原子替换”写入，取消写入流时不再删除原存档，存档路径检查拒绝 `\x`、`D:x`、`//server` 等越界写法，`SteamAPI_Shutdown` 之后记录进程存活心跳以追踪退出缓慢；
   - 启动器源代码移入 `source/launcher/`，由 `build_all.cmd` 一并编译，移除原版 `play_offline.cpp` 与 `source/portable/`。

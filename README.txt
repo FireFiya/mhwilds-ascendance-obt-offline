@@ -6,7 +6,6 @@
    解压后，demo 根目录应该同时有：
      MonsterHunterWilds.exe
      Start_Offline.exe
-     Close_Offline.cmd
      mhws_offline\
    其中 Start_Offline.exe 必须和 MonsterHunterWilds.exe 在同一级目录。
 2. 先完全退出正在运行的游戏，然后双击 Start_Offline.exe。
@@ -40,8 +39,9 @@
 - 调用 mhws_offline\inject_launcher.exe 启动游戏，并在后台等待到游戏退出。
 - 一切正常时不会弹出任何提示，只在以下情况提示：
   - 启动前发现上次的 MonsterHunterWilds.exe 还在后台运行：询问是否强制关闭后再启动（默认“否”）。
-  - 游戏进程没有启动，或 5 分钟内没有出现游戏窗口。
-  - 游戏窗口关闭后，进程超过 60 秒仍未结束：提示可能卡住了（只提示，不会自动关闭游戏）。
+  - 游戏进程没有启动。
+  - 5 分钟内没有出现游戏窗口，或游戏窗口关闭后进程超过 60 秒仍未结束：
+    询问是否强制关闭（默认“否”；按“否”会继续等待，不会自动关闭游戏）。
     注意：正常退出时，游戏窗口关闭后进程可能还需要数十秒（实测约 40 秒）才会结束，属于正常现象。
   - 游戏异常结束（崩溃）：显示结束代码。
 - 游戏结束后会检查本次是否有写入存档，结果记录在日志中。
@@ -73,7 +73,6 @@
 
 七、文件说明
 Start_Offline.exe                根目录启动器（也可添加到 Steam 非 Steam 游戏）
-Close_Offline.cmd                强制关闭残留的游戏进程（未存档的进度会丢失）
 mhws_offline\inject_launcher.exe 进程启动与内存兼容层加载器（传入本地手柄参数）
 mhws_offline\mhws_steam_shim.dll 离线兼容层（Steam、存档、网络响应、假 WebSocket）
 mhws_offline\assets\             离线回放所需的少量本地响应资源
@@ -84,7 +83,7 @@ mhws_offline\steam_shim_calls.log 运行日志（首次运行后生成）
 source\                          全部源代码与构建脚本（离线兼容层出自原作者）
 
 八、卸载
-删除 demo 根目录下的 Start_Offline.exe、Close_Offline.cmd 和 mhws_offline 文件夹即可
+删除 demo 根目录下的 Start_Offline.exe、README.txt 和 mhws_offline 文件夹即可
 （mhws_offline\save_backups 里有存档备份，删除前可先另存）。
 存档位于上面的 userdata 目录，不会因为删除启动包而丢失。
 
@@ -95,7 +94,6 @@ source\                          全部源代码与构建脚本（离线兼容�
 - 本仓库是上述仓库的 fork，在其基础上：
   - 以 Start_Offline.exe（含源代码 start_offline.c）与 launcher.ini 取代原版的
     Play_Offline.exe 和 Play_Offline.cmd；
-  - 新增 Close_Offline.cmd；
   - 启动前自动备份存档；
   - 修改离线兼容层：存档改为先写临时文件再替换（避免写到一半损坏）、
     更严格的存档路径检查、退出阶段的追踪日志；

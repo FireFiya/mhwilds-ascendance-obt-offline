@@ -42,7 +42,6 @@ Create the following layout in the demo root directory:
 
 ```text
 Start_Offline.exe
-Close_Offline.cmd
 README.txt
 mhws_offline\
   inject_launcher.exe
@@ -58,7 +57,7 @@ Copy:
 - `source\steam_shim\mhws_steam_shim.dll` to `mhws_offline\`
 - `source\steam_shim\assets\` to `mhws_offline\assets\`
 
-`Close_Offline.cmd`, `README.txt` and `mhws_offline\launcher.ini` are kept in the
+`README.txt` and `mhws_offline\launcher.ini` are kept in the
 repository root as plain files.
 
 ## What the Compiled Code Does
@@ -66,7 +65,8 @@ repository root as plain files.
 - `Start_Offline.exe` checks the layout, offers to close a leftover game
   process, backs up the save folder to `mhws_offline\save_backups\`, starts
   `mhws_offline\inject_launcher.exe`, then waits for the game to exit and logs
-  the result to `mhws_offline\launcher.log`.
+  the result to `mhws_offline\launcher.log`. If the game hangs, it asks
+  whether to force-close it (default: No).
 - `inject_launcher.exe` starts `MonsterHunterWilds.exe` with
   `/HID/UseISteamInput:False`, loads `mhws_steam_shim.dll` into that same
   process, and redirects the game's in-memory `steam_api64.dll` import calls to
