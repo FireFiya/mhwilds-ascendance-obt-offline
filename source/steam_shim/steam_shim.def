@@ -1,0 +1,18 @@
+LIBRARY mhws_steam_shim
+EXPORTS
+    SteamAPI_GetHSteamPipe
+    SteamAPI_GetHSteamUser
+    SteamAPI_Init
+    SteamAPI_InitSafe
+    SteamAPI_IsSteamRunning
+    SteamAPI_RegisterCallResult
+    SteamAPI_RegisterCallback
+    SteamAPI_RestartAppIfNecessary
+    SteamAPI_RunCallbacks
+    SteamAPI_Shutdown
+    SteamAPI_UnregisterCallResult
+    SteamAPI_UnregisterCallback
+    SteamInternal_ContextInit
+    SteamInternal_FindOrCreateUserInterface
+    MHWS_ProxyLog
+    MHWS_PatchSteamImports
